@@ -2,6 +2,7 @@
 
 use crate::listener::Listener;
 use crate::receivers::get_meter;
+use crate::receivers::otlp::{AckWait, send_message};
 use crate::receivers::otlp_output::OTLPOutput;
 use crate::topology::batch::BatchSizer;
 use crate::topology::payload::{Message, RequestContext};
@@ -29,6 +30,7 @@ use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
 use std::collections::HashMap;
 use std::default::Default;
 use std::error::Error;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tonic::transport::server::Router;
@@ -42,6 +44,7 @@ pub struct OTLPGrpcServerBuilder {
     logs_output: Option<OTLPOutput<Message<ResourceLogs>>>,
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_timeout: Option<Duration>,
 }
 
 impl OTLPGrpcServerBuilder {}
@@ -83,6 +86,11 @@ impl OTLPGrpcServerBuilder {
         self
     }
 
+    pub fn with_ack_timeout(mut self, ack_timeout: Option<Duration>) -> Self {
+        self.ack_timeout = ack_timeout;
+        self
+    }
+
     pub fn build(self) -> OTLPGrpcServer {
         OTLPGrpcServer {
             traces_output: self.traces_output,
@@ -91,6 +99,7 @@ impl OTLPGrpcServerBuilder {
             max_recv_msg_size_mib: self.max_recv_msg_size_mib,
             include_metadata: self.include_metadata,
             headers_to_include: self.headers_to_include,
+            ack_timeout: self.ack_timeout,
         }
     }
 }
@@ -102,6 +111,7 @@ pub struct OTLPGrpcServer {
     max_recv_msg_size_mib: Option<usize>,
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_timeout: Option<Duration>,
 }
 
 impl OTLPGrpcServer {
@@ -120,6 +130,8 @@ impl OTLPGrpcServer {
             self.logs_output.clone(),
             self.include_metadata,
             self.headers_to_include.clone(),
+            self.ack_timeout
+                .map(|timeout| AckWait::new(timeout, cancellation.clone())),
         );
         let stream = listener.into_stream()?;
 
@@ -195,6 +207,7 @@ struct CollectorService {
     tags: [KeyValue; 1],
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_wait: Option<AckWait>,
 }
 
 impl CollectorService {
@@ -204,6 +217,7 @@ impl CollectorService {
         logs_tx: Option<OTLPOutput<Message<ResourceLogs>>>,
         include_metadata: bool,
         headers_to_include: Vec<String>,
+        ack_wait: Option<AckWait>,
     ) -> Self {
         Self {
             traces_tx,
@@ -250,6 +264,7 @@ impl CollectorService {
             tags: [KeyValue::new("protocol", "grpc")],
             include_metadata,
             headers_to_include,
+            ack_wait,
         }
     }
 
@@ -287,13 +302,16 @@ impl TraceService for CollectorService {
             None => Err(Status::unavailable("OTLP trace receiver is disabled")),
             Some(traces_tx) => {
                 let count = BatchSizer::size_of(trace_request.resource_spans.as_slice()) as u64;
-                match traces_tx
-                    .send(Message {
+                match send_message(
+                    traces_tx,
+                    Message {
                         metadata: None,
                         payload: trace_request.resource_spans,
                         request_context: req_context,
-                    })
-                    .await
+                    },
+                    self.ack_wait.as_ref(),
+                )
+                .await
                 {
                     Ok(_) => {
                         self.accepted_spans_records_counter.add(count, &self.tags);
@@ -301,9 +319,9 @@ impl TraceService for CollectorService {
                             partial_success: None,
                         }))
                     }
-                    Err(_) => {
+                    Err(reason) => {
                         self.refused_spans_records_counter.add(count, &self.tags);
-                        Err(Status::unavailable("channel was disconnected"))
+                        Err(Status::unavailable(reason))
                     }
                 }
             }
@@ -323,13 +341,16 @@ impl MetricsService for CollectorService {
             None => Err(Status::unavailable("OTLP metrics receiver is disabled")),
             Some(metrics_tx) => {
                 let count = BatchSizer::size_of(metrics_request.resource_metrics.as_slice()) as u64;
-                match metrics_tx
-                    .send(Message {
+                match send_message(
+                    metrics_tx,
+                    Message {
                         metadata: None,
                         request_context: req_context,
                         payload: metrics_request.resource_metrics,
-                    })
-                    .await
+                    },
+                    self.ack_wait.as_ref(),
+                )
+                .await
                 {
                     Ok(_) => {
                         self.accepted_metric_points_counter.add(count, &self.tags);
@@ -337,9 +358,9 @@ impl MetricsService for CollectorService {
                             partial_success: None,
                         }))
                     }
-                    Err(_) => {
+                    Err(reason) => {
                         self.refused_metric_points_counter.add(count, &self.tags);
-                        Err(Status::unavailable("channel was disconnected"))
+                        Err(Status::unavailable(reason))
                     }
                 }
             }
@@ -359,13 +380,16 @@ impl LogsService for CollectorService {
             None => Err(Status::unavailable("OTLP logs receiver is disabled")),
             Some(logs_tx) => {
                 let count = BatchSizer::size_of(logs_request.resource_logs.as_slice()) as u64;
-                match logs_tx
-                    .send(Message {
+                match send_message(
+                    logs_tx,
+                    Message {
                         metadata: None,
                         payload: logs_request.resource_logs,
                         request_context: req_context,
-                    })
-                    .await
+                    },
+                    self.ack_wait.as_ref(),
+                )
+                .await
                 {
                     Ok(_) => {
                         self.accepted_log_records_counter.add(count, &self.tags);
@@ -373,9 +397,9 @@ impl LogsService for CollectorService {
                             partial_success: None,
                         }))
                     }
-                    Err(_) => {
+                    Err(reason) => {
                         self.refused_log_records_counter.add(count, &self.tags);
-                        Err(Status::unavailable("channel was disconnected"))
+                        Err(Status::unavailable(reason))
                     }
                 }
             }
@@ -389,7 +413,7 @@ mod tests {
     use crate::listener::Listener;
     use crate::receivers::otlp::otlp_grpc::OTLPGrpcServer;
     use crate::receivers::otlp_output::OTLPOutput;
-    use crate::topology::payload::{Message, RequestContext};
+    use crate::topology::payload::{Ack, ExporterError, Message, MessageMetadata, RequestContext};
     use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
     use opentelemetry_proto::tonic::collector::logs::v1::{
         ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -406,10 +430,11 @@ mod tests {
     use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
     use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
     use std::net::SocketAddr;
+    use std::time::Duration;
     use tokio_test::{assert_err, assert_ok};
     use tokio_util::sync::CancellationToken;
     use tonic::metadata::{MetadataKey, MetadataValue};
-    use tonic::{Response, Status};
+    use tonic::{Code, Response, Status};
     use utilities::otlp::FakeOTLP;
 
     #[tokio::test]
@@ -590,6 +615,54 @@ mod tests {
             }
         }
         srv_fut.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_follows_the_acknowledgement() {
+        let (traces_tx, mut traces_rx) = bounded::<Message<ResourceSpans>>(10);
+        let (metrics_tx, mut metrics_rx) = bounded::<Message<ResourceMetrics>>(10);
+        let (logs_tx, mut logs_rx) = bounded::<Message<ResourceLogs>>(10);
+
+        let listener = Listener::listen_async("[::1]:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.bound_address().unwrap();
+        let srv = OTLPGrpcServer::builder()
+            .with_traces_output(Some(OTLPOutput::new(traces_tx)))
+            .with_metrics_output(Some(OTLPOutput::new(metrics_tx)))
+            .with_logs_output(Some(OTLPOutput::new(logs_tx)))
+            .with_ack_timeout(Some(Duration::from_secs(30)))
+            .build();
+        let cancel = CancellationToken::new();
+        let cancel_token = cancel.clone();
+        let srv_task = tokio::spawn(async move { srv.serve(listener, cancel_token).await });
+
+        async fn respond(metadata: Option<MessageMetadata>, exported: bool) {
+            let metadata = metadata.unwrap();
+            if exported {
+                metadata.ack().await.unwrap();
+            } else {
+                metadata.nack(ExporterError::Cancelled).await.unwrap();
+            }
+        }
+
+        for exported in [true, false] {
+            let (traces, metrics, logs, ..) = tokio::join!(
+                send_trace_msg(addr, FakeOTLP::trace_service_request()),
+                send_metrics_msg(addr, FakeOTLP::metrics_service_request()),
+                send_logs_msg(addr, FakeOTLP::logs_service_request()),
+                async { respond(traces_rx.next().await.unwrap().metadata, exported).await },
+                async { respond(metrics_rx.next().await.unwrap().metadata, exported).await },
+                async { respond(logs_rx.next().await.unwrap().metadata, exported).await },
+            );
+            for err in [traces.err(), metrics.err(), logs.err()] {
+                let expected = (!exported).then_some(Code::Unavailable);
+                assert_eq!(expected, err.map(|status| status.code()));
+            }
+        }
+
+        cancel.cancel();
+        srv_task.await.unwrap().unwrap();
     }
 
     async fn send_trace_msg(

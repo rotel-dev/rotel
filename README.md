@@ -170,12 +170,22 @@ Any option above that does not contain a default is considered false or unset by
 | --otlp-receiver-traces-http-path  | /v1/traces           |                                                                    |
 | --otlp-receiver-metrics-http-path | /v1/metrics          |                                                                    |
 | --otlp-receiver-logs-http-path    | /v1/logs             |                                                                    |
+| --otlp-receiver-ack-timeout       |                      | See [below](#otlp-receiver-acknowledgement)                        |
 | --otel-resource-attributes        |                      |                                                                    |
 | --enable-internal-telemetry       |                      |                                                                    |
 
 The PID and LOG files are only used when run in `--daemon` mode.
 
 See the section for [Multiple Exporters](#multiple-exporters) for how to configure multiple exporters
+
+### OTLP receiver acknowledgement
+
+By default, the OTLP receiver responds as soon as a request is queued, so the client never learns of a failed export. Set
+`--otlp-receiver-ack-timeout` (e.g. `"8s"`, below the client's own timeout) to respond only once every exporter has
+acknowledged the request. The file exporter does so once data is buffered, before it is written.
+
+A failed export or a timeout returns HTTP 503 or gRPC `UNAVAILABLE`, so that the client retries. This can deliver data
+more than once.
 
 ### OTLP exporter configuration
 

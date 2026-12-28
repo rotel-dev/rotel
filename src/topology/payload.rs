@@ -60,6 +60,7 @@ pub enum RequestContext {
 pub enum MessageMetadataInner {
     Kafka(KafkaMetadata),
     Forwarder(ForwarderMetadata),
+    Otlp(OtlpMetadata),
     #[cfg(feature = "file_receiver")]
     File(FileMetadata),
     #[cfg(feature = "kmsg_receiver")]
@@ -98,6 +99,15 @@ impl MessageMetadata {
     pub fn forwarder(metadata: ForwarderMetadata) -> Self {
         Self {
             data: MessageMetadataInner::Forwarder(metadata),
+            ref_count: Arc::new(AtomicU32::new(1)),
+            response_claimed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Create new MessageMetadata with Otlp variant, starting with ref_count = 1
+    pub fn otlp(metadata: OtlpMetadata) -> Self {
+        Self {
+            data: MessageMetadataInner::Otlp(metadata),
             ref_count: Arc::new(AtomicU32::new(1)),
             response_claimed: Arc::new(AtomicBool::new(false)),
         }
@@ -293,6 +303,34 @@ impl PartialEq for ForwarderMetadata {
     }
 }
 
+/// Metadata for an OTLP request whose response waits for the acknowledgement.
+/// Each request has its own channel, so no request identifier is needed.
+#[derive(Clone)]
+pub struct OtlpMetadata {
+    ack_chan: BoundedSender<OtlpAcknowledgement>,
+}
+
+impl OtlpMetadata {
+    pub fn new(ack_chan: BoundedSender<OtlpAcknowledgement>) -> Self {
+        Self { ack_chan }
+    }
+}
+
+// Manual Debug for OtlpMetadata since BoundedSender doesn't implement Debug
+impl std::fmt::Debug for OtlpMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtlpMetadata").finish_non_exhaustive()
+    }
+}
+
+// Manual PartialEq for OtlpMetadata since BoundedSender can't be compared
+impl PartialEq for OtlpMetadata {
+    fn eq(&self, _other: &Self) -> bool {
+        // We don't compare ack_chan as it's not meaningful for equality
+        true
+    }
+}
+
 // TODO: consider whether we want a generic reason or enum.
 pub trait Ack {
     #[allow(async_fn_in_trait)]
@@ -347,6 +385,9 @@ impl MessageMetadata {
                         .await?;
                 }
             }
+            MessageMetadataInner::Otlp(om) => {
+                om.ack_chan.send(OtlpAcknowledgement::Ack).await?;
+            }
             #[cfg(feature = "file_receiver")]
             MessageMetadataInner::File(fm) => {
                 if let Some(ack_chan) = &fm.ack_chan {
@@ -394,6 +435,9 @@ impl MessageMetadata {
                         }))
                         .await?;
                 }
+            }
+            MessageMetadataInner::Otlp(om) => {
+                om.ack_chan.send(OtlpAcknowledgement::Nack).await?;
             }
             #[cfg(feature = "file_receiver")]
             MessageMetadataInner::File(fm) => {
@@ -609,6 +653,13 @@ pub enum ForwarderAcknowledgement {
 
 pub struct ForwarderPayloadDetails {
     pub request_id: String,
+}
+
+/// Acknowledgement message from exporter back to the OTLP receiver
+#[derive(Debug, PartialEq)]
+pub enum OtlpAcknowledgement {
+    Ack,
+    Nack,
 }
 
 /// Error types that can occur during export operations

@@ -67,6 +67,16 @@ pub struct OTLPReceiverArgs {
     )]
     pub otlp_receiver_logs_http_path: String,
 
+    /// Wait up to this long for the exporters to acknowledge a request before responding to it.
+    /// Unset by default, which responds as soon as the request is queued.
+    #[arg(
+        long,
+        env = "ROTEL_OTLP_RECEIVER_ACK_TIMEOUT",
+        value_parser = humantime::parse_duration
+    )]
+    #[serde(with = "humantime_serde")]
+    pub otlp_receiver_ack_timeout: Option<std::time::Duration>,
+
     /// Enable including HTTP request headers in message metadata (context).
     /// When enabled, specified headers are stored in context and can be accessed by processors.
     /// This follows the OTel Collector pattern where processors pull from context to add attributes.
@@ -114,6 +124,7 @@ impl Default for OTLPReceiverArgs {
             otlp_receiver_traces_http_path: "/v1/traces".to_string(),
             otlp_receiver_metrics_http_path: "/v1/metrics".to_string(),
             otlp_receiver_logs_http_path: "/v1/logs".to_string(),
+            otlp_receiver_ack_timeout: None,
             otlp_http_include_metadata: false,
             otlp_http_headers_to_include: String::new(),
             otlp_grpc_include_metadata: false,
@@ -134,6 +145,7 @@ impl From<&OTLPReceiverArgs> for OTLPReceiverConfig {
             otlp_receiver_traces_http_path: value.otlp_receiver_traces_http_path.to_owned(),
             otlp_receiver_metrics_http_path: value.otlp_receiver_metrics_http_path.to_owned(),
             otlp_receiver_logs_http_path: value.otlp_receiver_logs_http_path.to_owned(),
+            otlp_receiver_ack_timeout: value.otlp_receiver_ack_timeout,
             otlp_http_include_metadata: value.otlp_http_include_metadata,
             otlp_http_headers_to_include: value
                 .otlp_http_headers_to_include
