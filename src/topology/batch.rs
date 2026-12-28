@@ -96,7 +96,7 @@ impl<T: BatchSizer + BatchSplittable> NestedBatch<T>
         // take enough from new_items to fill our current batch and push the remaining self.items.
         while !new_items.is_empty() && self.item_count < self.max_size {
             let s = new_items[0].size_of();
-            if s < self.max_size - self.item_count {
+            if s <= self.max_size - self.item_count {
                 self.items.push(new_items.remove(0));
                 self.item_count += s;
             } else {
@@ -385,6 +385,21 @@ mod tests {
                 panic!("Expected Kafka metadata in second message");
             }
         }
+    }
+
+    #[test]
+    fn test_message_that_exactly_fills_batch_leaves_no_remainder() {
+        let mut batch =
+            NestedBatch::<Message<ResourceSpans>>::new(5, Duration::from_secs(1), false);
+        let metadata = MessageMetadata::kafka(KafkaMetadata::new(1, 0, 1, None));
+        let request = FakeOTLP::trace_service_request_with_spans(1, 5);
+
+        let message = Message::new(Some(metadata), request.resource_spans, None);
+        let flushed = batch.offer(vec![message]).unwrap().unwrap();
+
+        // An empty remainder would hold a reference that is only acked with a later batch
+        assert_eq!(1, flushed[0].metadata.as_ref().unwrap().ref_count());
+        assert!(batch.take_batch().is_empty());
     }
 
     #[test]
