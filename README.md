@@ -180,17 +180,12 @@ See the section for [Multiple Exporters](#multiple-exporters) for how to configu
 
 ### OTLP receiver acknowledgement
 
-By default, the OTLP receiver responds with success as soon as a request is queued, so the client is not told if the
-export fails later. Set `--otlp-receiver-ack-timeout` (for example `"8s"`) to respond only once every exporter has
-acknowledged the request.
+By default, the OTLP receiver responds as soon as a request is queued, so the client never learns of a failed export. Set
+`--otlp-receiver-ack-timeout` (e.g. `"8s"`, below the client's own timeout) to respond only once every exporter has
+acknowledged the request. The file exporter does so once data is buffered, before it is written.
 
-If an export fails, or is not acknowledged within the timeout, the receiver responds with HTTP 503 or gRPC
-`UNAVAILABLE`, which OTLP clients retry. Data can then be delivered more than once, because an export can still succeed
-after the timeout, or succeed in one exporter and fail in another.
-
-Responses take longer with this option, as they wait for the batch to be flushed and exported. Set the timeout below the
-client's own export timeout. An acknowledgement is only as durable as the exporter's: the file exporter, for example,
-acknowledges data once it is buffered.
+A failed export or a timeout returns HTTP 503 or gRPC `UNAVAILABLE`, so that the client retries. This can deliver data
+more than once.
 
 ### OTLP exporter configuration
 
