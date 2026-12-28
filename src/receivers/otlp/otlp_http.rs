@@ -31,6 +31,7 @@ use tracing::{debug, error};
 
 use crate::listener::Listener;
 use crate::receivers::get_meter;
+use crate::receivers::otlp::send_message;
 use crate::topology::batch::BatchSizer;
 use crate::topology::payload::{Message, OTLPInto, RequestContext};
 use opentelemetry::KeyValue;
@@ -73,6 +74,7 @@ pub struct OTLPHttpServerBuilder {
     header_timeout: Option<Duration>,
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_timeout: Option<Duration>,
 }
 
 impl OTLPHttpServerBuilder {
@@ -126,6 +128,11 @@ impl OTLPHttpServerBuilder {
         self
     }
 
+    pub fn with_ack_timeout(mut self, ack_timeout: Option<Duration>) -> Self {
+        self.ack_timeout = ack_timeout;
+        self
+    }
+
     pub fn build(self) -> OTLPHttpServer {
         OTLPHttpServer {
             trace_output: self.trace_output,
@@ -137,6 +144,7 @@ impl OTLPHttpServerBuilder {
             logs_path: self.logs_path,
             include_metadata: self.include_metadata,
             headers_to_include: self.headers_to_include,
+            ack_timeout: self.ack_timeout,
         }
     }
 }
@@ -151,6 +159,7 @@ pub struct OTLPHttpServer {
     header_timeout: Duration,
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_timeout: Option<Duration>,
 }
 
 impl OTLPHttpServer {
@@ -172,6 +181,7 @@ impl OTLPHttpServer {
             self.logs_path.clone(),
             self.include_metadata,
             self.headers_to_include.clone(),
+            self.ack_timeout,
         );
 
         // To bridge Tower->Hyper we must wrap the tower service
@@ -273,6 +283,7 @@ fn build_service(
     logs_path: String,
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_timeout: Option<Duration>,
 ) -> Trace<
     RequestBodyLimit<Compression<ValidateRequestHeader<OTLPService, ValidateOTLPContentType>>>,
     HttpMakeClassifier,
@@ -300,6 +311,7 @@ fn build_service(
             logs_path,
             include_metadata,
             headers_to_include,
+            ack_timeout,
         ))
 }
 
@@ -313,6 +325,7 @@ struct OTLPService {
     logs_path: String,
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_timeout: Option<Duration>,
     accepted_spans_records_counter: Counter<u64>,
     accepted_metric_points_counter: Counter<u64>,
     accepted_log_records_counter: Counter<u64>,
@@ -332,6 +345,7 @@ impl OTLPService {
         logs_path: String,
         include_metadata: bool,
         headers_to_include: Vec<String>,
+        ack_timeout: Option<Duration>,
     ) -> Self {
         // Compute this once
 
@@ -344,6 +358,7 @@ impl OTLPService {
             logs_path,
             include_metadata,
             headers_to_include,
+            ack_timeout,
             accepted_spans_records_counter: get_meter()
                 .u64_counter("rotel_receiver_accepted_spans")
                 .with_description(
@@ -407,6 +422,7 @@ where
                 let path = req.uri().path();
                 let include_metadata = self.include_metadata;
                 let headers_to_include = self.headers_to_include.clone();
+                let ack_timeout = self.ack_timeout;
                 let tags = self.tags.clone();
 
                 if path == self.traces_path {
@@ -431,6 +447,7 @@ where
                         tags,
                         include_metadata,
                         headers_to_include,
+                        ack_timeout,
                     ));
                 }
                 if path == self.metrics_path {
@@ -455,6 +472,7 @@ where
                         tags,
                         include_metadata,
                         headers_to_include,
+                        ack_timeout,
                     ));
                 }
                 if path == self.logs_path {
@@ -479,6 +497,7 @@ where
                         tags,
                         include_metadata,
                         headers_to_include,
+                        ack_timeout,
                     ));
                 }
                 Box::pin(futures::future::ok(
@@ -575,6 +594,7 @@ async fn handle<
     tags: [KeyValue; 1],
     include_metadata: bool,
     headers_to_include: Vec<String>,
+    ack_timeout: Option<Duration>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error>
 where
     <H as Body>::Error: Display + Debug + Send + Sync + ToString,
@@ -642,14 +662,12 @@ where
     let otlp_payload = otlp_req.otlp_into();
     let count = BatchSizer::size_of(otlp_payload.as_slice());
 
-    match output
-        .send(Message {
-            metadata: None,
-            request_context: http_request_ctx,
-            payload: otlp_payload,
-        })
-        .await
-    {
+    let message = Message {
+        metadata: None,
+        request_context: http_request_ctx,
+        payload: otlp_payload,
+    };
+    match send_message(&output, message, ack_timeout).await {
         Ok(_) => {
             // No partial success at the moment
             let body = compute_ok_resp::<ExpResp>(json_resp).unwrap();
@@ -730,7 +748,7 @@ mod tests {
         MAX_BODY_SIZE, OTLPHttpServer, OTLPService, ValidateOTLPContentType, build_service,
     };
     use crate::receivers::otlp_output::OTLPOutput;
-    use crate::topology::payload::RequestContext;
+    use crate::topology::payload::{Ack, ExporterError, RequestContext};
     use hyper_util::service::TowerToHyperService;
     use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
     use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
@@ -1080,10 +1098,51 @@ mod tests {
             "/v1/logs".to_string(),
             false,
             vec![],
+            None,
         );
         let svc = TowerToHyperService::new(svc);
 
         (svc, trace_rx, metrics_rx, logs_rx)
+    }
+
+    #[tokio::test]
+    async fn response_follows_the_acknowledgement() {
+        for (exported, expected) in [
+            (true, StatusCode::OK),
+            (false, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let (trace_tx, mut trace_rx) =
+                bounded::<crate::topology::payload::Message<ResourceSpans>>(10);
+            let svc = TowerToHyperService::new(build_service(
+                Some(OTLPOutput::new(trace_tx)),
+                None,
+                None,
+                "/v1/traces".to_string(),
+                "/v1/metrics".to_string(),
+                "/v1/logs".to_string(),
+                false,
+                vec![],
+                Some(Duration::from_secs(30)),
+            ));
+
+            let body = FakeOTLP::trace_service_request().encode_to_vec();
+            let req: Request<Full<Bytes>> = Request::builder()
+                .uri("/v1/traces")
+                .method(Method::POST)
+                .header(CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+
+            let (resp, _) = join!(svc.call(req), async {
+                let metadata = trace_rx.next().await.unwrap().metadata.unwrap();
+                if exported {
+                    metadata.ack().await.unwrap();
+                } else {
+                    metadata.nack(ExporterError::Cancelled).await.unwrap();
+                }
+            });
+            assert_eq!(expected, resp.unwrap().status());
+        }
     }
 
     fn new_client() -> Client<HttpConnector, Full<Bytes>> {
@@ -1127,6 +1186,7 @@ mod tests {
             "/v1/logs".to_string(),
             include_metadata,
             headers_to_include,
+            None,
         );
         let svc = TowerToHyperService::new(svc);
 
