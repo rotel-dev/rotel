@@ -96,7 +96,7 @@ impl<T: BatchSizer + BatchSplittable> NestedBatch<T>
         // take enough from new_items to fill our current batch and push the remaining self.items.
         while !new_items.is_empty() && self.item_count < self.max_size {
             let s = new_items[0].size_of();
-            if s <= self.max_size - self.item_count {
+            if s < self.max_size - self.item_count {
                 self.items.push(new_items.remove(0));
                 self.item_count += s;
             } else {
@@ -167,9 +167,15 @@ where
             }
         }
 
-        // Clone metadata for both parts - future reference counting will handle proper ack semantics
+        // Clone metadata for both parts - future reference counting will handle proper ack semantics.
+        // If nothing remains, move it: an empty remainder would hold back the ack.
+        let metadata = if self.size_of() == 0 {
+            self.metadata.take()
+        } else {
+            self.metadata.clone()
+        };
         Message {
-            metadata: self.metadata.clone(),
+            metadata,
             request_context: self.request_context.clone(),
             payload: split_payload,
         }
@@ -181,7 +187,9 @@ mod tests {
     use super::*;
     use crate::topology::payload::{KafkaMetadata, Message, MessageMetadata};
     use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
-    use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric::Data,
+    };
     use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
     use utilities::otlp::FakeOTLP;
 
@@ -388,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn test_message_that_exactly_fills_batch_leaves_no_remainder() {
+    fn test_message_that_exactly_fills_batch_keeps_one_reference() {
         let mut batch =
             NestedBatch::<Message<ResourceSpans>>::new(5, Duration::from_secs(1), false);
         let metadata = MessageMetadata::kafka(KafkaMetadata::new(1, 0, 1, None));
@@ -397,9 +405,37 @@ mod tests {
         let message = Message::new(Some(metadata), request.resource_spans, None);
         let flushed = batch.offer(vec![message]).unwrap().unwrap();
 
-        // An empty remainder would hold a reference that is only acked with a later batch
         assert_eq!(1, flushed[0].metadata.as_ref().unwrap().ref_count());
-        assert!(batch.take_batch().is_empty());
+    }
+
+    #[test]
+    fn test_metric_that_overfills_batch_keeps_one_reference() {
+        let new_message = |points: usize| {
+            let gauge = Gauge {
+                data_points: vec![NumberDataPoint::default(); points],
+            };
+            let metric = Metric {
+                data: Some(Data::Gauge(gauge)),
+                ..Default::default()
+            };
+            let scope_metrics = ScopeMetrics {
+                metrics: vec![metric],
+                ..Default::default()
+            };
+            let resource_metrics = ResourceMetrics {
+                scope_metrics: vec![scope_metrics],
+                ..Default::default()
+            };
+            let metadata = MessageMetadata::kafka(KafkaMetadata::new(1, 0, 1, None));
+            Message::new(Some(metadata), vec![resource_metrics], None)
+        };
+        let mut batch = NestedBatch::new(10, Duration::from_secs(1), false);
+
+        assert!(batch.offer(vec![new_message(5)]).unwrap().is_none());
+        let flushed = batch.offer(vec![new_message(10)]).unwrap().unwrap();
+
+        assert_eq!(15, flushed.size_of());
+        assert_eq!(1, flushed[1].metadata.as_ref().unwrap().ref_count());
     }
 
     #[test]

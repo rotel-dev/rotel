@@ -2,7 +2,7 @@
 
 use crate::listener::Listener;
 use crate::receivers::get_meter;
-use crate::receivers::otlp::send_message;
+use crate::receivers::otlp::{AckWait, send_message};
 use crate::receivers::otlp_output::OTLPOutput;
 use crate::topology::batch::BatchSizer;
 use crate::topology::payload::{Message, RequestContext};
@@ -130,7 +130,8 @@ impl OTLPGrpcServer {
             self.logs_output.clone(),
             self.include_metadata,
             self.headers_to_include.clone(),
-            self.ack_timeout,
+            self.ack_timeout
+                .map(|timeout| AckWait::new(timeout, cancellation.clone())),
         );
         let stream = listener.into_stream()?;
 
@@ -206,7 +207,7 @@ struct CollectorService {
     tags: [KeyValue; 1],
     include_metadata: bool,
     headers_to_include: Vec<String>,
-    ack_timeout: Option<Duration>,
+    ack_wait: Option<AckWait>,
 }
 
 impl CollectorService {
@@ -216,7 +217,7 @@ impl CollectorService {
         logs_tx: Option<OTLPOutput<Message<ResourceLogs>>>,
         include_metadata: bool,
         headers_to_include: Vec<String>,
-        ack_timeout: Option<Duration>,
+        ack_wait: Option<AckWait>,
     ) -> Self {
         Self {
             traces_tx,
@@ -263,7 +264,7 @@ impl CollectorService {
             tags: [KeyValue::new("protocol", "grpc")],
             include_metadata,
             headers_to_include,
-            ack_timeout,
+            ack_wait,
         }
     }
 
@@ -308,7 +309,7 @@ impl TraceService for CollectorService {
                         payload: trace_request.resource_spans,
                         request_context: req_context,
                     },
-                    self.ack_timeout,
+                    self.ack_wait.as_ref(),
                 )
                 .await
                 {
@@ -347,7 +348,7 @@ impl MetricsService for CollectorService {
                         request_context: req_context,
                         payload: metrics_request.resource_metrics,
                     },
-                    self.ack_timeout,
+                    self.ack_wait.as_ref(),
                 )
                 .await
                 {
@@ -386,7 +387,7 @@ impl LogsService for CollectorService {
                         payload: logs_request.resource_logs,
                         request_context: req_context,
                     },
-                    self.ack_timeout,
+                    self.ack_wait.as_ref(),
                 )
                 .await
                 {

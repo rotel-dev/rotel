@@ -928,14 +928,9 @@ impl Agent {
             });
         }
 
-        let mut receivers_exit_timeout = Duration::from_secs(3);
-
         for config in rec_config.values() {
             match config {
                 ReceiverConfig::Otlp(config) => {
-                    // Requests may still be waiting for their acknowledgement at shutdown
-                    receivers_exit_timeout += config.otlp_receiver_ack_timeout.unwrap_or_default();
-
                     //
                     // OTLP GRPC server
                     //
@@ -1237,9 +1232,9 @@ impl Agent {
         // Step one, cancel the receivers and wait for their termination.
         receivers_cancel.cancel();
 
-        // Wait for receivers to finish
+        // Wait up until one second for receivers to finish
         let res =
-            wait::wait_for_tasks_with_timeout(&mut receivers_task_set, receivers_exit_timeout)
+            wait::wait_for_tasks_with_timeout(&mut receivers_task_set, Duration::from_secs(3))
                 .await;
         if let Err(e) = res {
             return Err(format!("timed out waiting for receiver exit: {}", e).into());

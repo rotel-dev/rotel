@@ -31,7 +31,7 @@ use tracing::{debug, error};
 
 use crate::listener::Listener;
 use crate::receivers::get_meter;
-use crate::receivers::otlp::send_message;
+use crate::receivers::otlp::{AckWait, send_message};
 use crate::topology::batch::BatchSizer;
 use crate::topology::payload::{Message, OTLPInto, RequestContext};
 use opentelemetry::KeyValue;
@@ -181,7 +181,8 @@ impl OTLPHttpServer {
             self.logs_path.clone(),
             self.include_metadata,
             self.headers_to_include.clone(),
-            self.ack_timeout,
+            self.ack_timeout
+                .map(|timeout| AckWait::new(timeout, cancellation.clone())),
         );
 
         // To bridge Tower->Hyper we must wrap the tower service
@@ -283,7 +284,7 @@ fn build_service(
     logs_path: String,
     include_metadata: bool,
     headers_to_include: Vec<String>,
-    ack_timeout: Option<Duration>,
+    ack_wait: Option<AckWait>,
 ) -> Trace<
     RequestBodyLimit<Compression<ValidateRequestHeader<OTLPService, ValidateOTLPContentType>>>,
     HttpMakeClassifier,
@@ -311,7 +312,7 @@ fn build_service(
             logs_path,
             include_metadata,
             headers_to_include,
-            ack_timeout,
+            ack_wait,
         ))
 }
 
@@ -325,7 +326,7 @@ struct OTLPService {
     logs_path: String,
     include_metadata: bool,
     headers_to_include: Vec<String>,
-    ack_timeout: Option<Duration>,
+    ack_wait: Option<AckWait>,
     accepted_spans_records_counter: Counter<u64>,
     accepted_metric_points_counter: Counter<u64>,
     accepted_log_records_counter: Counter<u64>,
@@ -345,7 +346,7 @@ impl OTLPService {
         logs_path: String,
         include_metadata: bool,
         headers_to_include: Vec<String>,
-        ack_timeout: Option<Duration>,
+        ack_wait: Option<AckWait>,
     ) -> Self {
         // Compute this once
 
@@ -358,7 +359,7 @@ impl OTLPService {
             logs_path,
             include_metadata,
             headers_to_include,
-            ack_timeout,
+            ack_wait,
             accepted_spans_records_counter: get_meter()
                 .u64_counter("rotel_receiver_accepted_spans")
                 .with_description(
@@ -422,7 +423,7 @@ where
                 let path = req.uri().path();
                 let include_metadata = self.include_metadata;
                 let headers_to_include = self.headers_to_include.clone();
-                let ack_timeout = self.ack_timeout;
+                let ack_wait = self.ack_wait.clone();
                 let tags = self.tags.clone();
 
                 if path == self.traces_path {
@@ -447,7 +448,7 @@ where
                         tags,
                         include_metadata,
                         headers_to_include,
-                        ack_timeout,
+                        ack_wait,
                     ));
                 }
                 if path == self.metrics_path {
@@ -472,7 +473,7 @@ where
                         tags,
                         include_metadata,
                         headers_to_include,
-                        ack_timeout,
+                        ack_wait,
                     ));
                 }
                 if path == self.logs_path {
@@ -497,7 +498,7 @@ where
                         tags,
                         include_metadata,
                         headers_to_include,
-                        ack_timeout,
+                        ack_wait,
                     ));
                 }
                 Box::pin(futures::future::ok(
@@ -594,7 +595,7 @@ async fn handle<
     tags: [KeyValue; 1],
     include_metadata: bool,
     headers_to_include: Vec<String>,
-    ack_timeout: Option<Duration>,
+    ack_wait: Option<AckWait>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error>
 where
     <H as Body>::Error: Display + Debug + Send + Sync + ToString,
@@ -667,7 +668,7 @@ where
         request_context: http_request_ctx,
         payload: otlp_payload,
     };
-    match send_message(&output, message, ack_timeout).await {
+    match send_message(&output, message, ack_wait.as_ref()).await {
         Ok(_) => {
             // No partial success at the moment
             let body = compute_ok_resp::<ExpResp>(json_resp).unwrap();
@@ -744,6 +745,7 @@ mod tests {
     extern crate utilities;
     use crate::bounded_channel::{BoundedReceiver, bounded};
     use crate::listener::Listener;
+    use crate::receivers::otlp::AckWait;
     use crate::receivers::otlp::otlp_http::{
         MAX_BODY_SIZE, OTLPHttpServer, OTLPService, ValidateOTLPContentType, build_service,
     };
@@ -1122,7 +1124,10 @@ mod tests {
                 "/v1/logs".to_string(),
                 false,
                 vec![],
-                Some(Duration::from_secs(30)),
+                Some(AckWait::new(
+                    Duration::from_secs(30),
+                    CancellationToken::new(),
+                )),
             ));
 
             let body = FakeOTLP::trace_service_request().encode_to_vec();

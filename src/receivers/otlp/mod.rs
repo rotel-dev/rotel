@@ -6,7 +6,9 @@ use crate::receivers::otlp_output::OTLPOutput;
 use crate::topology::payload::{Message, MessageMetadata, OtlpAcknowledgement, OtlpMetadata};
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::select;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub struct OTLPReceiverConfig {
@@ -26,18 +28,47 @@ pub struct OTLPReceiverConfig {
     pub otlp_grpc_headers_to_include: Vec<String>,
 }
 
-/// Send a message into the pipeline. With `ack_timeout` set, also wait for the pipeline to
-/// acknowledge it, so that a later failure is returned to the caller.
+/// How long requests can still wait once the receiver starts to shut down. Must be shorter than the
+/// time the agent gives the receivers to exit.
+const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Makes a request wait until the exporters acknowledge it.
+#[derive(Clone)]
+struct AckWait {
+    timeout: Duration,
+    shutdown_deadline: CancellationToken,
+}
+
+impl AckWait {
+    fn new(timeout: Duration, shutdown: CancellationToken) -> Self {
+        // One deadline for all requests, also for those that arrive during the shutdown
+        let shutdown_deadline = CancellationToken::new();
+        let deadline = shutdown_deadline.clone();
+        tokio::spawn(async move {
+            shutdown.cancelled().await;
+            sleep(SHUTDOWN_ACK_TIMEOUT).await;
+            deadline.cancel();
+        });
+
+        Self {
+            timeout,
+            shutdown_deadline,
+        }
+    }
+}
+
+/// Send a message into the pipeline. With `ack_wait` set, also wait for the pipeline to acknowledge
+/// it, so that a later failure is returned to the caller.
 ///
 /// The error describes the failure. After a timeout the message may still be exported.
 async fn send_message<T>(
     output: &OTLPOutput<Message<T>>,
     mut message: Message<T>,
-    ack_timeout: Option<Duration>,
+    ack_wait: Option<&AckWait>,
 ) -> Result<(), &'static str> {
     const DISCONNECTED: &str = "channel was disconnected";
 
-    let Some(ack_timeout) = ack_timeout else {
+    let Some(ack_wait) = ack_wait else {
         return output.send(message).await.map_err(|_| DISCONNECTED);
     };
 
@@ -45,13 +76,22 @@ async fn send_message<T>(
     // channel disconnects and the wait ends without running into the timeout.
     let (ack_tx, mut ack_rx) = bounded(1);
     message.metadata = Some(MessageMetadata::otlp(OtlpMetadata::new(ack_tx)));
-    output.send(message).await.map_err(|_| DISCONNECTED)?;
 
-    match timeout(ack_timeout, ack_rx.next()).await {
-        Ok(Some(OtlpAcknowledgement::Ack)) => Ok(()),
-        Ok(Some(OtlpAcknowledgement::Nack)) => Err("export failed"),
-        Ok(None) => Err("message was dropped before it was exported"),
-        Err(_) => Err("timed out waiting for the export"),
+    // The timeouts include the time to queue the message. Until it is queued, dropping the future
+    // withdraws it.
+    let acknowledged = async {
+        output.send(message).await.map_err(|_| DISCONNECTED)?;
+        match ack_rx.next().await {
+            Some(OtlpAcknowledgement::Ack) => Ok(()),
+            Some(OtlpAcknowledgement::Nack) => Err("export failed"),
+            None => Err("message was dropped before it was exported"),
+        }
+    };
+    select! {
+        biased;
+        result = acknowledged => result,
+        _ = sleep(ack_wait.timeout) => Err("timed out waiting for the export"),
+        _ = ack_wait.shutdown_deadline.cancelled() => Err("shutting down before the export finished"),
     }
 }
 
@@ -62,9 +102,16 @@ mod tests {
     use crate::topology::batch::BatchSplittable;
     use crate::topology::payload::Ack;
     use opentelemetry_proto::tonic::trace::v1::ResourceSpans;
+    use tokio::time::{Instant, timeout};
     use utilities::otlp::FakeOTLP;
 
-    const LONG: Duration = Duration::from_secs(30);
+    fn wait_for(timeout: Duration) -> AckWait {
+        AckWait::new(timeout, CancellationToken::new())
+    }
+
+    fn long_wait() -> AckWait {
+        wait_for(Duration::from_secs(30))
+    }
 
     fn new_output() -> (
         OTLPOutput<Message<ResourceSpans>>,
@@ -92,7 +139,8 @@ mod tests {
     #[tokio::test]
     async fn waits_until_every_part_is_acked() {
         let (output, mut rx) = new_output();
-        let send = send_message(&output, new_message(2), Some(LONG));
+        let ack_wait = long_wait();
+        let send = send_message(&output, new_message(2), Some(&ack_wait));
         tokio::pin!(send);
 
         let mut rest = tokio::select! {
@@ -112,7 +160,8 @@ mod tests {
     async fn fails_without_waiting_when_the_message_is_dropped() {
         let (output, mut rx) = new_output();
 
-        let send = send_message(&output, new_message(1), Some(LONG));
+        let ack_wait = long_wait();
+        let send = send_message(&output, new_message(1), Some(&ack_wait));
         let (res, _) = tokio::join!(timeout(Duration::from_secs(5), send), async {
             drop(rx.next().await.unwrap())
         });
@@ -124,8 +173,38 @@ mod tests {
     async fn fails_when_the_ack_does_not_arrive_in_time() {
         let (output, _rx) = new_output();
 
-        let res = send_message(&output, new_message(1), Some(Duration::from_millis(20))).await;
+        let ack_wait = wait_for(Duration::from_millis(20));
+        let res = send_message(&output, new_message(1), Some(&ack_wait)).await;
 
         assert_eq!(Err("timed out waiting for the export"), res);
+    }
+
+    #[tokio::test]
+    async fn timeout_includes_queueing_and_withdraws_the_message() {
+        let (output, mut rx) = new_output();
+        output.send(new_message(1)).await.unwrap(); // fills the queue
+
+        let ack_wait = wait_for(Duration::from_millis(20));
+        let send = send_message(&output, new_message(2), Some(&ack_wait));
+        let res = timeout(Duration::from_secs(5), send).await;
+
+        assert_eq!(Ok(Err("timed out waiting for the export")), res);
+        assert_eq!(1, rx.next().await.unwrap().payload.len());
+        assert!(rx.try_recv().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_that_arrive_during_shutdown_share_its_deadline() {
+        let (output, _rx) = new_output();
+        let shutdown = CancellationToken::new();
+        let ack_wait = AckWait::new(Duration::from_secs(30), shutdown.clone());
+
+        let start = Instant::now();
+        shutdown.cancel();
+        sleep(SHUTDOWN_ACK_TIMEOUT / 2).await;
+        let res = send_message(&output, new_message(1), Some(&ack_wait)).await;
+
+        assert_eq!(Err("shutting down before the export finished"), res);
+        assert!(start.elapsed() < SHUTDOWN_ACK_TIMEOUT + Duration::from_millis(10));
     }
 }
