@@ -3,15 +3,6 @@ use crate::receivers::otlp::OTLPReceiverConfig;
 use clap::Args;
 use serde::Deserialize;
 use std::net::SocketAddr;
-use std::time::Duration;
-
-fn parse_ack_timeout(s: &str) -> Result<Duration, String> {
-    match humantime::parse_duration(s) {
-        Ok(Duration::ZERO) => Err("must be longer than zero".to_string()),
-        Ok(timeout) => Ok(timeout),
-        Err(e) => Err(e.to_string()),
-    }
-}
 
 #[derive(Debug, Args, Clone, Deserialize)]
 #[serde(default)]
@@ -81,10 +72,10 @@ pub struct OTLPReceiverArgs {
     #[arg(
         long,
         env = "ROTEL_OTLP_RECEIVER_ACK_TIMEOUT",
-        value_parser = parse_ack_timeout
+        value_parser = humantime::parse_duration
     )]
     #[serde(with = "humantime_serde")]
-    pub otlp_receiver_ack_timeout: Option<Duration>,
+    pub otlp_receiver_ack_timeout: Option<std::time::Duration>,
 
     /// Enable including HTTP request headers in message metadata (context).
     /// When enabled, specified headers are stored in context and can be accessed by processors.
@@ -170,17 +161,5 @@ impl From<&OTLPReceiverArgs> for OTLPReceiverConfig {
                 .filter(|s| !s.is_empty())
                 .collect(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_ack_timeout() {
-        assert_eq!(Ok(Duration::from_secs(8)), parse_ack_timeout("8s"));
-        assert!(parse_ack_timeout("0s").is_err());
-        assert!(parse_ack_timeout("8").is_err());
     }
 }
